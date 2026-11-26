@@ -1,0 +1,13 @@
+# 统一文本文件的仓库和工作区换行符为 LF，避免跨平台协作时反复转换
+* text=auto eol=lf
+
+# 常见二进制文件不进行文本换行处理
+*.7z binary
+*.gz binary
+*.gif binary
+*.ico binary
+*.jpeg binary
+*.jpg binary
+*.pdf binary
+*.png binary
+*.zip binary

@@ -1,0 +1,67 @@
+# 操作系统文件
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# 编辑器和 IDE 配置
+.idea/
+.vscode/
+*.code-workspace
+*.swp
+*.swo
+*~
+
+# 日志、临时文件和备份文件
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+*.temp
+*.bak
+*.orig
+
+# 本地环境变量和配置
+.env
+.env.*
+!.env.example
+*.local
+
+# 通用构建产物和缓存
+build/
+dist/
+out/
+target/
+coverage/
+.cache/
+
+# Node.js
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+*.egg-info/
+
+# Java / Gradle
+.gradle/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+
+# 密钥和证书
+*.pem
+*.key
