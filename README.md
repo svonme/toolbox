@@ -9,6 +9,7 @@
 | 工具 | 简要描述 | 详细说明 |
 | --- | --- | --- |
 | [`compose.sh`](./compose.sh) | Docker Compose 服务管理辅助脚本，支持启动、停止、重启服务，以及在目标容器中执行 Nginx 命令。 | [使用说明](./doc/compose.md) |
+| [`process.sh`](./process.sh) / [`process.ps1`](./process.ps1) | Linux 与 Windows 通用可执行文件管理脚本，支持启停、状态查看、重启和持续查看日志。 | [使用说明](./doc/process.md) |
 
 ## 目录约定
 
