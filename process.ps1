@@ -1,10 +1,10 @@
 ﻿# 通用 Windows 前台进程管理脚本；从 PowerShell 直接调用，无需批处理入口。
-# 状态文件保存在当前用户目录，按可执行文件的绝对路径隔离。
+# 临时文件直接保存在脚本目录的 tmp 文件夹。
 param(
     [Parameter(Mandatory = $true, Position = 0)]
     [ValidateSet('start', 'stop', 'status', 'restart')]
     [string]$Action,
-    [Parameter(Mandatory = $true, Position = 1)]
+    [Parameter(Position = 1)]
     [string]$Executable,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$ProgramArguments
@@ -12,21 +12,45 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if ($Action -in @('stop', 'status') -and $ProgramArguments.Count -gt 0) { throw 'stop 和 status 不接受程序参数' }
-if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) { throw "可执行文件不存在: $Executable" }
-$executablePath = (Resolve-Path -LiteralPath $Executable).Path
-$hashProvider = [System.Security.Cryptography.SHA256]::Create()
-try {
-    $hashBytes = $hashProvider.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($executablePath.ToLowerInvariant()))
-    $key = ([System.BitConverter]::ToString($hashBytes) -replace '-', '').Substring(0, 32)
-} finally { $hashProvider.Dispose() }
-$stateRoot = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'ExecutableManager' } else { Join-Path $HOME '.local/state/ExecutableManager' }
-$stateDir = Join-Path $stateRoot $key
+$scriptDirectory = $PSScriptRoot
+$stateDir = Join-Path $scriptDirectory 'tmp'
+$executableFile = Join-Path $stateDir 'executable.txt'
 $pidFile = Join-Path $stateDir 'pid'
 $argsFile = Join-Path $stateDir 'args.json'
 $workdirFile = Join-Path $stateDir 'workdir.txt'
 $stdoutLog = Join-Path $stateDir 'stdout.log'
 $stderrLog = Join-Path $stateDir 'stderr.log'
 $lockFile = Join-Path $stateDir 'control.lock'
+
+function Resolve-ExecutablePath {
+    param([string]$Candidate)
+    $source = '命令行参数'
+    if ([string]::IsNullOrWhiteSpace($Candidate)) {
+        $source = "记录文件 $executableFile"
+        if (-not (Test-Path -LiteralPath $executableFile -PathType Leaf)) {
+            throw "无法获取可执行文件名称，请先执行 start <可执行文件路径>"
+        }
+        try { $Candidate = [System.IO.File]::ReadAllText($executableFile).Trim() }
+        catch { throw "无法读取可执行文件记录: $executableFile" }
+        if ([string]::IsNullOrWhiteSpace($Candidate)) {
+            throw "无法从记录文件获取可执行文件名称: $executableFile"
+        }
+    }
+    if (-not (Test-Path -LiteralPath $Candidate -PathType Leaf)) {
+        throw "$source 中的可执行文件不存在或无法对应实际文件: $Candidate"
+    }
+    try { $resolvedPath = (Resolve-Path -LiteralPath $Candidate -ErrorAction Stop).Path }
+    catch { throw "$source 中的可执行文件无法解析为实际文件: $Candidate" }
+    if ([string]::IsNullOrWhiteSpace($resolvedPath)) {
+        throw "$source 中的可执行文件无法解析为实际文件: $Candidate"
+    }
+    return $resolvedPath
+}
+
+if ($Action -eq 'start' -and [string]::IsNullOrWhiteSpace($Executable)) {
+    throw 'start 必须指定可执行文件路径'
+}
+$executablePath = Resolve-ExecutablePath $Executable
 
 function Get-ManagedProcess {
     if (-not (Test-Path -LiteralPath $pidFile)) { return $null }
@@ -85,6 +109,7 @@ function Start-ManagedProcess {
         Remove-Item -LiteralPath $pidFile -ErrorAction SilentlyContinue
         throw "程序启动失败，请查看日志: $stdoutLog 和 $stderrLog"
     }
+    [System.IO.File]::WriteAllText($executableFile, $executablePath)
     Write-Host "程序已启动，PID: $($process.Id)；日志: $stdoutLog 和 $stderrLog"
 }
 

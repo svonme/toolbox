@@ -5,29 +5,69 @@ set -euo pipefail
 umask 077
 
 usage() {
-  echo "用法: $0 {start|stop|status|restart} /path/to/executable [程序参数...]" >&2
+  echo "用法: $0 {start|stop|status|restart} [/path/to/executable] [程序参数...]" >&2
   exit 2
 }
 
-[[ $# -ge 2 ]] || usage
+[[ $# -ge 1 ]] || usage
 action=$1
 shift
 case "$action" in start|stop|status|restart) ;; *) usage ;; esac
-executable=$1
-shift
+executable=''
+if [[ "$action" == start ]]; then
+  [[ $# -ge 1 ]] || { echo "start 必须指定可执行文件路径" >&2; exit 2; }
+  executable=$1
+  shift
+elif [[ $# -gt 0 ]]; then
+  executable=$1
+  shift
+fi
 if [[ "$action" == stop || "$action" == status ]] && [[ $# -ne 0 ]]; then usage; fi
-[[ -f "$executable" ]] || { echo "可执行文件不存在: $executable" >&2; exit 1; }
-executable=$(readlink -f "$executable")
-[[ -x "$executable" ]] || { echo "文件没有执行权限: $executable" >&2; exit 1; }
 
-# 状态目录位于当前用户目录，并按可执行文件的绝对路径隔离；无需写入程序安装目录。
-state_root=${XDG_STATE_HOME:-"$HOME/.local/state"}/executable-manager
-key=$(printf '%s' "$executable" | sha256sum | cut -c1-32)
-state_dir="$state_root/$key"
+# 状态文件直接位于脚本目录的临时文件夹。
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+state_dir="$script_dir/tmp"
+executable_file="$state_dir/executable.txt"
 pid_file="$state_dir/pid"
 args_file="$state_dir/args"
 workdir_file="$state_dir/workdir"
 log_file="$state_dir/output.log"
+
+resolve_executable() {
+  local candidate="$executable" source='命令行参数'
+  if [[ -z "$candidate" ]]; then
+    source="记录文件 $executable_file"
+    if [[ ! -f "$executable_file" ]]; then
+      echo "无法获取可执行文件名称，请先执行 start <可执行文件路径>" >&2
+      return 1
+    fi
+    candidate=$(<"$executable_file")
+    candidate=${candidate%$'\r'}
+    if [[ -z "$candidate" ]]; then
+      echo "无法从记录文件获取可执行文件名称: $executable_file" >&2
+      return 1
+    fi
+  fi
+  if [[ ! -f "$candidate" ]]; then
+    echo "$source 中的可执行文件不存在或无法对应实际文件: $candidate" >&2
+    return 1
+  fi
+  candidate=$(readlink -f -- "$candidate") || {
+    echo "$source 中的可执行文件无法解析为实际文件: $candidate" >&2
+    return 1
+  }
+  if [[ ! -f "$candidate" ]]; then
+    echo "$source 中的可执行文件不存在或无法对应实际文件: $candidate" >&2
+    return 1
+  fi
+  if [[ ! -x "$candidate" ]]; then
+    echo "文件没有执行权限: $candidate" >&2
+    return 1
+  fi
+  executable=$candidate
+}
+
+resolve_executable
 
 if [[ "$action" != status ]]; then
   command -v flock > /dev/null || { echo "缺少 flock，无法安全管理并发启动" >&2; exit 1; }
@@ -78,6 +118,7 @@ start() {
   printf '%s %s\n' "$managed_pid" "$started_at" > "$pid_file"
   sleep 1
   if [[ -n "$(running_pid || true)" ]]; then
+    printf '%s\n' "$executable" > "$executable_file"
     echo "程序已启动，PID: $managed_pid；日志: $log_file"
   else
     rm -f "$pid_file"
@@ -131,7 +172,13 @@ case "$action" in
   status) status ;;
   restart)
     # 未传新参数时沿用上次启动参数和工作目录。
-    if [[ $# -eq 0 && -f "$args_file" ]]; then mapfile -d '' -t saved_args < "$args_file"; set -- "${saved_args[@]}"; fi
+    if [[ $# -eq 0 && -f "$args_file" ]]; then
+      saved_args=()
+      while IFS= read -r -d '' saved_arg; do
+        saved_args+=("$saved_arg")
+      done < "$args_file"
+      set -- "${saved_args[@]}"
+    fi
     if [[ -f "$workdir_file" ]]; then cd "$(<"$workdir_file")"; fi
     stop
     start "$@"

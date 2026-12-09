@@ -46,8 +46,11 @@ get_container_names() {
 
 get_container_name() {
     local -a container_names
+    local container_name
 
-    mapfile -t container_names < <(get_container_names)
+    while IFS= read -r container_name; do
+        container_names+=("$container_name")
+    done < <(get_container_names)
 
     if [ "${#container_names[@]}" -eq 0 ]; then
         echo "错误: 无法从 $COMPOSE_FILE 读取 container_name." >&2
@@ -59,10 +62,13 @@ get_container_name() {
 
 select_container_name() {
     local -a container_names
+    local container_name
     local selection
     local index
 
-    mapfile -t container_names < <(get_container_names)
+    while IFS= read -r container_name; do
+        container_names+=("$container_name")
+    done < <(get_container_names)
 
     if [ "${#container_names[@]}" -eq 0 ]; then
         echo "错误: 无法从 $COMPOSE_FILE 读取 container_name." >&2
