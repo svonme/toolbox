@@ -1,4 +1,5 @@
 ﻿# 通用 Windows 前台进程管理脚本；从 PowerShell 直接调用，无需批处理入口。
+# 支持原生可执行文件，以及通过常见解释器启动的脚本文件。
 # 临时文件直接保存在脚本目录的 tmp 文件夹。
 param(
     [Parameter(Mandatory = $true, Position = 0)]
@@ -22,27 +23,62 @@ $stdoutLog = Join-Path $stateDir 'stdout.log'
 $stderrLog = Join-Path $stateDir 'stderr.log'
 $lockFile = Join-Path $stateDir 'control.lock'
 
-function Resolve-ExecutablePath {
+# 直接在这里指定目标程序日志的编码。
+# 可选值：utf8（推荐）、gb18030（中文 Windows 程序常见编码）、oem（系统 OEM 编码）。
+$LogEncodingName = 'utf8'
+
+function Resolve-LogEncoding {
+    switch ($LogEncodingName.ToLowerInvariant()) {
+        'utf8' { return [System.Text.UTF8Encoding]::new($false) }
+        'gb18030' { return [System.Text.Encoding]::GetEncoding(936) }
+        'oem' { return [System.Text.Encoding]::GetEncoding([System.Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage) }
+        default { throw 'LogEncodingName 仅支持 utf8、gb18030 或 oem' }
+    }
+}
+
+$script:LogEncoding = Resolve-LogEncoding
+
+function Get-LogTail {
+    param([string]$Path)
+    $stream = $null
+    $reader = $null
+    $lines = [System.Collections.Generic.Queue[string]]::new()
+    try {
+        # 日志文件仍可能被后台程序占用，必须允许共享读写。
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $reader = [System.IO.StreamReader]::new($stream, $script:LogEncoding, $true)
+        while ($null -ne ($line = $reader.ReadLine())) {
+            if ($lines.Count -ge 30) { [void]$lines.Dequeue() }
+            $lines.Enqueue($line)
+        }
+    } finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+        elseif ($null -ne $stream) { $stream.Dispose() }
+    }
+    foreach ($line in $lines) { $line }
+}
+
+function Resolve-TargetPath {
     param([string]$Candidate)
     $source = '命令行参数'
     if ([string]::IsNullOrWhiteSpace($Candidate)) {
         $source = "记录文件 $executableFile"
         if (-not (Test-Path -LiteralPath $executableFile -PathType Leaf)) {
-            throw "无法获取可执行文件名称，请先执行 start <可执行文件路径>"
+            throw "无法获取目标文件名称，请先执行 start <目标文件路径>"
         }
         try { $Candidate = [System.IO.File]::ReadAllText($executableFile).Trim() }
-        catch { throw "无法读取可执行文件记录: $executableFile" }
+        catch { throw "无法读取目标文件记录: $executableFile" }
         if ([string]::IsNullOrWhiteSpace($Candidate)) {
-            throw "无法从记录文件获取可执行文件名称: $executableFile"
+            throw "无法从记录文件获取目标文件名称: $executableFile"
         }
     }
     if (-not (Test-Path -LiteralPath $Candidate -PathType Leaf)) {
-        throw "$source 中的可执行文件不存在或无法对应实际文件: $Candidate"
+        throw "$source 中的目标文件不存在或无法对应实际文件: $Candidate"
     }
     try { $resolvedPath = (Resolve-Path -LiteralPath $Candidate -ErrorAction Stop).Path }
-    catch { throw "$source 中的可执行文件无法解析为实际文件: $Candidate" }
+    catch { throw "$source 中的目标文件无法解析为实际文件: $Candidate" }
     if ([string]::IsNullOrWhiteSpace($resolvedPath)) {
-        throw "$source 中的可执行文件无法解析为实际文件: $Candidate"
+        throw "$source 中的目标文件无法解析为实际文件: $Candidate"
     }
     return $resolvedPath
 }
@@ -50,7 +86,134 @@ function Resolve-ExecutablePath {
 if ($Action -eq 'start' -and [string]::IsNullOrWhiteSpace($Executable)) {
     throw 'start 必须指定可执行文件路径'
 }
-$executablePath = Resolve-ExecutablePath $Executable
+
+function Resolve-CommandPath {
+    param([string[]]$Candidates)
+    foreach ($candidate in @($Candidates)) {
+        if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+        if ([System.IO.Path]::IsPathRooted($candidate) -or $candidate -match '[\\/]') {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                try { return (Resolve-Path -LiteralPath $candidate -ErrorAction Stop).Path } catch { continue }
+            }
+            continue
+        }
+        $command = Get-Command $candidate -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $command -and -not [string]::IsNullOrWhiteSpace($command.Path)) {
+            return $command.Path
+        }
+    }
+    throw "未找到可用的启动程序: $($Candidates -join ', ')"
+}
+
+function Test-NativeExecutable {
+    param([string]$Path)
+    $extension = [System.IO.Path]::GetExtension($Path).ToLowerInvariant()
+    if ($extension -in @('.exe', '.com', '.scr')) { return $true }
+    $stream = $null
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        $buffer = New-Object byte[] 2
+        return ($stream.Read($buffer, 0, 2) -eq 2 -and $buffer[0] -eq 0x4d -and $buffer[1] -eq 0x5a)
+    } catch {
+        return $false
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+    }
+}
+
+function Get-ShebangPlan {
+    param(
+        [string]$TargetPath,
+        [string[]]$UserArguments
+    )
+    $firstLine = Get-Content -LiteralPath $TargetPath -TotalCount 1 -ErrorAction SilentlyContinue
+    if ([string]::IsNullOrWhiteSpace($firstLine) -or $firstLine -notmatch '^\s*#!\s*(?<body>.+)$') { return $null }
+
+    $tokens = @($matches.body.Trim() -split '\s+')
+    if ($tokens.Count -eq 0 -or [string]::IsNullOrWhiteSpace($tokens[0])) { return $null }
+    $interpreter = $tokens[0]
+    $interpreterArguments = @()
+    if ([System.IO.Path]::GetFileName($interpreter) -eq 'env' -and $tokens.Count -gt 1) {
+        $envIndex = 1
+        if ($tokens[$envIndex] -eq '-S') { $envIndex++ }
+        if ($envIndex -ge $tokens.Count) { return $null }
+        $interpreter = $tokens[$envIndex]
+        if ($tokens.Count -gt ($envIndex + 1)) { $interpreterArguments = @($tokens[($envIndex + 1)..($tokens.Count - 1)]) }
+    } elseif ($tokens.Count -gt 1) {
+        $interpreterArguments = @($tokens[1..($tokens.Count - 1)])
+    }
+
+    $interpreterName = [System.IO.Path]::GetFileName($interpreter)
+    $launcherCandidates = @($interpreter, $interpreterName)
+    if ($interpreterName -in @('python', 'python2', 'python3')) {
+        $launcherCandidates = @($interpreter, $interpreterName, 'python.exe', 'py.exe')
+    }
+    try { $launcherPath = Resolve-CommandPath $launcherCandidates }
+    catch { throw "脚本的 shebang 指定了 '$interpreter'，但未找到对应的解释器" }
+    return [pscustomobject]@{
+        ExecutablePath = $launcherPath
+        Arguments = @($interpreterArguments) + @($TargetPath) + @($UserArguments)
+    }
+}
+
+function Resolve-LaunchPlan {
+    param(
+        [string]$TargetPath,
+        [string[]]$UserArguments
+    )
+    $extension = [System.IO.Path]::GetExtension($TargetPath).ToLowerInvariant()
+    $launcherCandidates = @()
+    $launcherPrefix = @()
+    switch ($extension) {
+        '.py' { $launcherCandidates = @('python.exe', 'py.exe') }
+        '.pyw' { $launcherCandidates = @('python.exe', 'py.exe') }
+        '.js' { $launcherCandidates = @('node.exe') }
+        '.mjs' { $launcherCandidates = @('node.exe') }
+        '.cjs' { $launcherCandidates = @('node.exe') }
+        '.sh' { $launcherCandidates = @('bash.exe', 'sh.exe') }
+        '.bash' { $launcherCandidates = @('bash.exe') }
+        '.ps1' { $launcherCandidates = @('pwsh.exe', 'powershell.exe'); $launcherPrefix = @('-NoProfile', '-File') }
+        '.bat' { $launcherCandidates = @('cmd.exe'); $launcherPrefix = @('/d', '/s', '/c') }
+        '.cmd' { $launcherCandidates = @('cmd.exe'); $launcherPrefix = @('/d', '/s', '/c') }
+        '.rb' { $launcherCandidates = @('ruby.exe') }
+        '.pl' { $launcherCandidates = @('perl.exe') }
+        '.php' { $launcherCandidates = @('php.exe') }
+        '.lua' { $launcherCandidates = @('lua.exe') }
+        '.r' { $launcherCandidates = @('Rscript.exe') }
+        '.jar' { $launcherCandidates = @('java.exe'); $launcherPrefix = @('-jar') }
+        '.go' { $launcherCandidates = @('go.exe'); $launcherPrefix = @('run') }
+        default { }
+    }
+    if ($launcherCandidates.Count -gt 0) {
+        $launcherPath = Resolve-CommandPath $launcherCandidates
+        return [pscustomobject]@{
+            ExecutablePath = $launcherPath
+            Arguments = @($launcherPrefix) + @($TargetPath) + @($UserArguments)
+        }
+    }
+
+    $shebangPlan = Get-ShebangPlan -TargetPath $TargetPath -UserArguments $UserArguments
+    if ($null -ne $shebangPlan) { return $shebangPlan }
+
+    if (Test-NativeExecutable $TargetPath) {
+        return [pscustomobject]@{
+            ExecutablePath = $TargetPath
+            Arguments = @($UserArguments)
+        }
+    }
+    throw "无法识别目标文件类型，且不是 Windows 原生可执行文件: $TargetPath"
+}
+
+$targetPath = Resolve-TargetPath $Executable
+if ($null -eq $ProgramArguments) { $userArguments = @() } else { $userArguments = @($ProgramArguments) }
+if ($Action -eq 'restart' -and $userArguments.Count -eq 0 -and (Test-Path -LiteralPath $argsFile)) {
+    $savedArguments = @(Get-Content -LiteralPath $argsFile -Raw | ConvertFrom-Json)
+    $userArguments = @($savedArguments)
+}
+$launchPlan = $null
+if ($Action -in @('start', 'restart')) {
+    $launchPlan = Resolve-LaunchPlan -TargetPath $targetPath -UserArguments $userArguments
+}
 
 function Get-ManagedProcess {
     if (-not (Test-Path -LiteralPath $pidFile)) { return $null }
@@ -77,8 +240,14 @@ function Quote-WindowsArgument {
 }
 
 function Start-ManagedProcess {
-    param([string[]]$ArgumentsToUse)
-    if ($null -eq $ArgumentsToUse) { $ArgumentsToUse = @() }
+    param(
+        [string]$LaunchPath,
+        [string[]]$LaunchArguments,
+        [string[]]$ArgumentsToPersist,
+        [string]$TargetPath
+    )
+    if ($null -eq $LaunchArguments) { $LaunchArguments = @() }
+    if ($null -eq $ArgumentsToPersist) { $ArgumentsToPersist = @() }
     $process = Get-ManagedProcess
     if ($null -ne $process) {
         Write-Host "程序已在运行，PID: $($process.Id)"
@@ -88,18 +257,18 @@ function Start-ManagedProcess {
     Remove-Item -LiteralPath $pidFile -ErrorAction SilentlyContinue
     $workingDirectory = (Get-Location).Path
     # 保存参数和工作目录，供独立调用的 restart 沿用；程序配置仍由调用方管理。
-    [System.IO.File]::WriteAllText($argsFile, (ConvertTo-Json -InputObject @($ArgumentsToUse) -Compress))
+    [System.IO.File]::WriteAllText($argsFile, (ConvertTo-Json -InputObject @($ArgumentsToPersist) -Compress))
     [System.IO.File]::WriteAllText($workdirFile, $workingDirectory)
     $startOptions = @{
-        FilePath = $executablePath
+        FilePath = $LaunchPath
         WorkingDirectory = $workingDirectory
         RedirectStandardOutput = $stdoutLog
         RedirectStandardError = $stderrLog
         WindowStyle = 'Hidden'
         PassThru = $true
     }
-    if ($ArgumentsToUse.Count -gt 0) {
-        $startOptions.ArgumentList = (($ArgumentsToUse | ForEach-Object { Quote-WindowsArgument $_ }) -join ' ')
+    if ($LaunchArguments.Count -gt 0) {
+        $startOptions.ArgumentList = (($LaunchArguments | ForEach-Object { Quote-WindowsArgument $_ }) -join ' ')
     }
     $process = Start-Process @startOptions
     Set-Content -LiteralPath $pidFile -Value "$($process.Id) $($process.StartTime.ToUniversalTime().Ticks)"
@@ -109,7 +278,7 @@ function Start-ManagedProcess {
         Remove-Item -LiteralPath $pidFile -ErrorAction SilentlyContinue
         throw "程序启动失败，请查看日志: $stdoutLog 和 $stderrLog"
     }
-    [System.IO.File]::WriteAllText($executableFile, $executablePath)
+    [System.IO.File]::WriteAllText($executableFile, $TargetPath)
     Write-Host "程序已启动，PID: $($process.Id)；日志: $stdoutLog 和 $stderrLog"
 }
 
@@ -135,24 +304,15 @@ function Show-ManagedStatus {
     }
     Write-Host "程序正在运行，PID: $($process.Id)"
     Write-Host '正在查看日志；按 Ctrl+C 退出日志查看'
-    $encodingChoice = if ($env:MANAGE_LOG_ENCODING) { $env:MANAGE_LOG_ENCODING.ToLowerInvariant() } else { 'utf8' }
-    switch ($encodingChoice) {
-        'utf8' { $tailEncoding = 'UTF8'; $readerEncoding = [System.Text.Encoding]::UTF8 }
-        'oem' {
-            $tailEncoding = 'Oem'
-            $readerEncoding = [System.Text.Encoding]::GetEncoding([System.Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
-        }
-        default { throw 'MANAGE_LOG_ENCODING 仅支持 utf8 或 oem' }
-    }
     $readers = @()
     try {
         foreach ($entry in @(@{ Path = $stdoutLog; Name = 'stdout' }, @{ Path = $stderrLog; Name = 'stderr' })) {
             if (-not (Test-Path -LiteralPath $entry.Path)) { continue }
-            Get-Content -LiteralPath $entry.Path -Tail 30 -Encoding $tailEncoding | ForEach-Object { Write-Host "[$($entry.Name)] $_" }
+            Get-LogTail -Path $entry.Path | ForEach-Object { Write-Host "[$($entry.Name)] $_" }
             # 共享读取允许后台程序继续写入，查看日志不会占用输出文件。
             $stream = [System.IO.File]::Open($entry.Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
             [void]$stream.Seek(0, [System.IO.SeekOrigin]::End)
-            $reader = [System.IO.StreamReader]::new($stream, $readerEncoding, $true)
+            $reader = [System.IO.StreamReader]::new($stream, $script:LogEncoding, $true)
             $readers += @{ Stream = $stream; Reader = $reader; Name = $entry.Name }
         }
         while ($true) {
@@ -182,20 +342,19 @@ if ($Action -ne 'status') {
 }
 try {
     switch ($Action) {
-        'start' { Start-ManagedProcess -ArgumentsToUse $ProgramArguments }
+        'start' {
+            Start-ManagedProcess -LaunchPath $launchPlan.ExecutablePath -LaunchArguments $launchPlan.Arguments -ArgumentsToPersist $userArguments -TargetPath $targetPath
+        }
         'stop' { Stop-ManagedProcess }
         'status' { Show-ManagedStatus }
         'restart' {
-            if ($ProgramArguments.Count -eq 0 -and (Test-Path -LiteralPath $argsFile)) {
-                $ProgramArguments = @((Get-Content -LiteralPath $argsFile -Raw | ConvertFrom-Json))
-            }
             if (Test-Path -LiteralPath $workdirFile) {
                 Push-Location -LiteralPath ([System.IO.File]::ReadAllText($workdirFile))
-                try { Stop-ManagedProcess; Start-ManagedProcess -ArgumentsToUse $ProgramArguments }
+                try { Stop-ManagedProcess; Start-ManagedProcess -LaunchPath $launchPlan.ExecutablePath -LaunchArguments $launchPlan.Arguments -ArgumentsToPersist $userArguments -TargetPath $targetPath }
                 finally { Pop-Location }
             } else {
                 Stop-ManagedProcess
-                Start-ManagedProcess -ArgumentsToUse $ProgramArguments
+                Start-ManagedProcess -LaunchPath $launchPlan.ExecutablePath -LaunchArguments $launchPlan.Arguments -ArgumentsToPersist $userArguments -TargetPath $targetPath
             }
         }
     }
