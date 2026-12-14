@@ -19,6 +19,7 @@ $executableFile = Join-Path $stateDir 'executable.txt'
 $pidFile = Join-Path $stateDir 'pid'
 $argsFile = Join-Path $stateDir 'args.json'
 $workdirFile = Join-Path $stateDir 'workdir.txt'
+$commandLog = Join-Path $stateDir 'command.log'
 $stdoutLog = Join-Path $stateDir 'stdout.log'
 $stderrLog = Join-Path $stateDir 'stderr.log'
 $lockFile = Join-Path $stateDir 'control.lock'
@@ -320,6 +321,14 @@ function Quote-WindowsArgument {
     return '"' + $escaped + '"'
 }
 
+function Format-WindowsCommandLine {
+    param(
+        [string]$LaunchPath,
+        [string[]]$LaunchArguments
+    )
+    return ((@($LaunchPath) + @($LaunchArguments)) | ForEach-Object { Quote-WindowsArgument ([string]$_) }) -join ' '
+}
+
 function Start-ManagedProcess {
     param(
         [string]$LaunchPath,
@@ -341,6 +350,10 @@ function Start-ManagedProcess {
     # 保存参数和工作目录，供独立调用的 restart 沿用；程序配置仍由调用方管理。
     [System.IO.File]::WriteAllText($argsFile, (ConvertTo-Json -InputObject @($ArgumentsToPersist) -Compress))
     [System.IO.File]::WriteAllText($workdirFile, $workingDirectory)
+    $commandLine = Format-WindowsCommandLine -LaunchPath $LaunchPath -LaunchArguments $LaunchArguments
+    $commandLogLine = "启动命令为: `"$commandLine`"$([Environment]::NewLine)"
+    [System.IO.File]::AppendAllText($commandLog, $commandLogLine, [System.Text.Encoding]::UTF8)
+    Write-Host "启动命令为: `"$commandLine`""
     $startOptions = @{
         FilePath = $LaunchPath
         WorkingDirectory = $workingDirectory
@@ -385,6 +398,9 @@ function Show-ManagedStatus {
         return
     }
     Write-Host "程序正在运行，PID: $($process.Id)"
+    if (Test-Path -LiteralPath $commandLog) {
+        Get-Content -LiteralPath $commandLog -Tail 1 | ForEach-Object { Write-Host "[command] $_" }
+    }
     Write-Host '正在查看日志；按 Ctrl+C 退出日志查看'
     $readers = @()
     try {

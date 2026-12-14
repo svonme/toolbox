@@ -82,6 +82,26 @@ resolve_launcher() {
   return 1
 }
 
+shell_quote() {
+  local value=$1
+  if [[ "$value" =~ ^[a-zA-Z0-9_./:=+@%-]+$ ]]; then
+    printf '%s' "$value"
+  else
+    value=${value//\'/\'\\\'\'}
+    printf "'%s'" "$value"
+  fi
+}
+
+format_command_line() {
+  local part command_line='' quoted
+  for part in "$@"; do
+    quoted=$(shell_quote "$part")
+    if [[ -n "$command_line" ]]; then command_line+=" "; fi
+    command_line+="$quoted"
+  done
+  printf '%s' "$command_line"
+}
+
 find_venv_root_from() {
   local current=$1 candidate parent
   while [[ -n "$current" ]]; do
@@ -291,7 +311,7 @@ running_pid() {
 }
 
 start() {
-  local managed_pid started_at working_directory
+  local managed_pid started_at working_directory command_line
   if managed_pid=$(running_pid); then
     echo "程序已在运行，PID: $managed_pid"
     return 0
@@ -303,6 +323,9 @@ start() {
   working_directory=${launch_workdir:-$PWD}
   printf '%s\n' "$working_directory" > "$workdir_file"
   # 模块模式在项目根目录启动；其他程序从调用目录启动，供程序读取配置和相对路径数据。
+  command_line=$(format_command_line "$launch_executable" "${launch_args[@]}")
+  printf '启动命令为: "%s"\n' "$command_line" >> "$log_file"
+  printf '启动命令为: "%s"\n' "$command_line"
   (
     cd -- "$working_directory"
     exec nohup "$launch_executable" "${launch_args[@]}"

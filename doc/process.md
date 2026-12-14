@@ -98,14 +98,16 @@ Linux 示例：
 
 `start` 使用调用时的当前目录作为目标程序工作目录。`restart` 会读取上次保存的工作目录和参数；传入新参数时则替换上次参数。
 
+每次实际启动前，脚本都会在终端输出 `启动命令为: "..."`，便于运维确认解释器、模块名和参数。例如 Python 虚拟环境项目会输出类似 `启动命令为: "...\\.venv\\Scripts\\python.exe -m src.app"` 或 `启动命令为: ".../.venv/bin/python -m src.app"`。
+
 ## 状态与日志
 
 Windows 的 `process.ps1` 会把参数和目标文件路径保存在 `tmp/` 中，以便下次 `restart` 沿用；不要通过命令行传入不宜持久化的密码。
 
 | 系统 | 状态及日志位置 |
 | --- | --- |
-| Linux | `process.sh` 所在目录的 `tmp/`；可执行文件路径记录在 `executable.txt`，合并日志为 `output.log`。 |
-| Windows | `process.ps1` 所在目录的 `tmp/`；可执行文件路径记录在 `executable.txt`，标准输出和错误日志分别为 `stdout.log`、`stderr.log`。 |
+| Linux | `process.sh` 所在目录的 `tmp/`；目标文件路径记录在 `executable.txt`，最终启动命令和合并输出记录在 `output.log`。 |
+| Windows | `process.ps1` 所在目录的 `tmp/`；目标文件路径记录在 `executable.txt`，最终启动命令记录在 `command.log`，标准输出和错误日志分别为 `stdout.log`、`stderr.log`。 |
 
 两套脚本都会直接在 `tmp/` 中创建状态文件，不再按目标程序创建子目录；同一脚本目录下同时只适合管理一个目标程序。
 
