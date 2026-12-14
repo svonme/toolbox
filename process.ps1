@@ -121,6 +121,84 @@ function Test-NativeExecutable {
     }
 }
 
+function Find-VirtualEnvironment {
+    param([string]$TargetPath)
+    $searchRoots = @(
+        (Split-Path -Parent $TargetPath),
+        (Get-Location).Path
+    )
+    $visited = @{}
+    foreach ($root in $searchRoots) {
+        $current = $root
+        while (-not [string]::IsNullOrWhiteSpace($current) -and -not $visited.ContainsKey($current)) {
+            $visited[$current] = $true
+            $candidate = Join-Path $current '.venv'
+            if (Test-Path -LiteralPath $candidate -PathType Container) { return $candidate }
+            $parent = Split-Path -Parent $current
+            if ($parent -eq $current) { break }
+            $current = $parent
+        }
+    }
+    return $null
+}
+
+function Convert-ToPythonModuleName {
+    param(
+        [string]$TargetPath,
+        [string]$ProjectRoot
+    )
+    $rootPath = ((Resolve-Path -LiteralPath $ProjectRoot -ErrorAction Stop).Path).TrimEnd('\') + '\'
+    $targetResolvedPath = (Resolve-Path -LiteralPath $TargetPath -ErrorAction Stop).Path
+    $relativeUri = ([System.Uri]$rootPath).MakeRelativeUri([System.Uri]$targetResolvedPath)
+    $relativePath = [System.Uri]::UnescapeDataString($relativeUri.ToString()) -replace '/', '\'
+    if ($relativePath -match '^\.\.(\\|$)') {
+        throw "Python 文件不在虚拟环境项目目录内，无法转换为模块名: $TargetPath"
+    }
+    if ($relativePath -match '\.pyw$') {
+        $modulePath = $relativePath.Substring(0, $relativePath.Length - 4)
+    } elseif ($relativePath -match '\.py$') {
+        $modulePath = $relativePath.Substring(0, $relativePath.Length - 3)
+    } else {
+        throw "Python 模块模式只支持 .py 或 .pyw 文件: $TargetPath"
+    }
+    $modulePath = $modulePath -replace '[\\/]', '.'
+    $moduleParts = @($modulePath -split '\.')
+    foreach ($part in $moduleParts) {
+        if ($part -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') {
+            throw "Python 文件路径包含非法模块名 '$part'，无法使用 -m: $TargetPath"
+        }
+    }
+    return ($moduleParts -join '.')
+}
+
+function Resolve-PythonLaunchPlan {
+    param(
+        [string]$TargetPath,
+        [string[]]$UserArguments
+    )
+    $venvPath = Find-VirtualEnvironment -TargetPath $TargetPath
+    if ($null -ne $venvPath) {
+        $projectRoot = Split-Path -Parent $venvPath
+        $pythonPath = Join-Path $venvPath 'Scripts\python.exe'
+        if (-not (Test-Path -LiteralPath $pythonPath -PathType Leaf)) {
+            throw "检测到虚拟环境目录，但缺少 Windows Python 解释器: $pythonPath"
+        }
+        $moduleName = Convert-ToPythonModuleName -TargetPath $TargetPath -ProjectRoot $projectRoot
+        return [pscustomobject]@{
+            ExecutablePath = (Resolve-Path -LiteralPath $pythonPath).Path
+            Arguments = @('-m', $moduleName) + @($UserArguments)
+            WorkingDirectory = $projectRoot
+        }
+    }
+
+    $launcherPath = Resolve-CommandPath @('python.exe', 'py.exe')
+    return [pscustomobject]@{
+        ExecutablePath = $launcherPath
+        Arguments = @($TargetPath) + @($UserArguments)
+        WorkingDirectory = $null
+    }
+}
+
 function Get-ShebangPlan {
     param(
         [string]$TargetPath,
@@ -153,6 +231,7 @@ function Get-ShebangPlan {
     return [pscustomobject]@{
         ExecutablePath = $launcherPath
         Arguments = @($interpreterArguments) + @($TargetPath) + @($UserArguments)
+        WorkingDirectory = $null
     }
 }
 
@@ -165,8 +244,8 @@ function Resolve-LaunchPlan {
     $launcherCandidates = @()
     $launcherPrefix = @()
     switch ($extension) {
-        '.py' { $launcherCandidates = @('python.exe', 'py.exe') }
-        '.pyw' { $launcherCandidates = @('python.exe', 'py.exe') }
+        '.py' { return (Resolve-PythonLaunchPlan -TargetPath $TargetPath -UserArguments $UserArguments) }
+        '.pyw' { return (Resolve-PythonLaunchPlan -TargetPath $TargetPath -UserArguments $UserArguments) }
         '.js' { $launcherCandidates = @('node.exe') }
         '.mjs' { $launcherCandidates = @('node.exe') }
         '.cjs' { $launcherCandidates = @('node.exe') }
@@ -189,6 +268,7 @@ function Resolve-LaunchPlan {
         return [pscustomobject]@{
             ExecutablePath = $launcherPath
             Arguments = @($launcherPrefix) + @($TargetPath) + @($UserArguments)
+            WorkingDirectory = $null
         }
     }
 
@@ -199,6 +279,7 @@ function Resolve-LaunchPlan {
         return [pscustomobject]@{
             ExecutablePath = $TargetPath
             Arguments = @($UserArguments)
+            WorkingDirectory = $null
         }
     }
     throw "无法识别目标文件类型，且不是 Windows 原生可执行文件: $TargetPath"
@@ -244,7 +325,8 @@ function Start-ManagedProcess {
         [string]$LaunchPath,
         [string[]]$LaunchArguments,
         [string[]]$ArgumentsToPersist,
-        [string]$TargetPath
+        [string]$TargetPath,
+        [string]$LaunchWorkingDirectory
     )
     if ($null -eq $LaunchArguments) { $LaunchArguments = @() }
     if ($null -eq $ArgumentsToPersist) { $ArgumentsToPersist = @() }
@@ -255,7 +337,7 @@ function Start-ManagedProcess {
     }
     New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
     Remove-Item -LiteralPath $pidFile -ErrorAction SilentlyContinue
-    $workingDirectory = (Get-Location).Path
+    $workingDirectory = if ([string]::IsNullOrWhiteSpace($LaunchWorkingDirectory)) { (Get-Location).Path } else { $LaunchWorkingDirectory }
     # 保存参数和工作目录，供独立调用的 restart 沿用；程序配置仍由调用方管理。
     [System.IO.File]::WriteAllText($argsFile, (ConvertTo-Json -InputObject @($ArgumentsToPersist) -Compress))
     [System.IO.File]::WriteAllText($workdirFile, $workingDirectory)
@@ -343,18 +425,18 @@ if ($Action -ne 'status') {
 try {
     switch ($Action) {
         'start' {
-            Start-ManagedProcess -LaunchPath $launchPlan.ExecutablePath -LaunchArguments $launchPlan.Arguments -ArgumentsToPersist $userArguments -TargetPath $targetPath
+            Start-ManagedProcess -LaunchPath $launchPlan.ExecutablePath -LaunchArguments $launchPlan.Arguments -ArgumentsToPersist $userArguments -TargetPath $targetPath -LaunchWorkingDirectory $launchPlan.WorkingDirectory
         }
         'stop' { Stop-ManagedProcess }
         'status' { Show-ManagedStatus }
         'restart' {
             if (Test-Path -LiteralPath $workdirFile) {
                 Push-Location -LiteralPath ([System.IO.File]::ReadAllText($workdirFile))
-                try { Stop-ManagedProcess; Start-ManagedProcess -LaunchPath $launchPlan.ExecutablePath -LaunchArguments $launchPlan.Arguments -ArgumentsToPersist $userArguments -TargetPath $targetPath }
+                try { Stop-ManagedProcess; Start-ManagedProcess -LaunchPath $launchPlan.ExecutablePath -LaunchArguments $launchPlan.Arguments -ArgumentsToPersist $userArguments -TargetPath $targetPath -LaunchWorkingDirectory $launchPlan.WorkingDirectory }
                 finally { Pop-Location }
             } else {
                 Stop-ManagedProcess
-                Start-ManagedProcess -LaunchPath $launchPlan.ExecutablePath -LaunchArguments $launchPlan.Arguments -ArgumentsToPersist $userArguments -TargetPath $targetPath
+                Start-ManagedProcess -LaunchPath $launchPlan.ExecutablePath -LaunchArguments $launchPlan.Arguments -ArgumentsToPersist $userArguments -TargetPath $targetPath -LaunchWorkingDirectory $launchPlan.WorkingDirectory
             }
         }
     }

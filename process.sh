@@ -82,6 +82,75 @@ resolve_launcher() {
   return 1
 }
 
+find_venv_root_from() {
+  local current=$1 candidate parent
+  while [[ -n "$current" ]]; do
+    candidate="$current/.venv"
+    if [[ -d "$candidate" ]]; then
+      printf '%s' "$current"
+      return 0
+    fi
+    parent=$(dirname -- "$current")
+    [[ "$parent" == "$current" ]] && break
+    current=$parent
+  done
+  return 1
+}
+
+find_venv_root() {
+  local target_dir current_dir
+  target_dir=$(dirname -- "$target")
+  if find_venv_root_from "$target_dir"; then return 0; fi
+  current_dir=$(pwd -P)
+  if [[ "$current_dir" != "$target_dir" ]] && find_venv_root_from "$current_dir"; then return 0; fi
+  return 1
+}
+
+python_module_name() {
+  local project_root=$1 relative part
+  case "$target" in
+    "$project_root"/*) relative=${target#"$project_root"/} ;;
+    *) echo "Python 文件不在虚拟环境项目目录内，无法转换为模块名: $target" >&2; return 1 ;;
+  esac
+  case "$relative" in
+    *.py) relative=${relative%.py} ;;
+    *.pyw) relative=${relative%.pyw} ;;
+    *) echo "Python 模块模式只支持 .py 或 .pyw 文件: $target" >&2; return 1 ;;
+  esac
+  relative=${relative//\//.}
+  IFS='.' read -r -a module_parts <<< "$relative"
+  for part in "${module_parts[@]}"; do
+    if [[ ! "$part" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+      echo "Python 文件路径包含非法模块名 '$part'，无法使用 -m: $target" >&2
+      return 1
+    fi
+  done
+  local module_name
+  (IFS=.; printf '%s' "${module_parts[*]}")
+}
+
+resolve_python_launch_plan() {
+  local venv_root python_path module_name
+  launch_workdir=''
+  if venv_root=$(find_venv_root); then
+    python_path="$venv_root/.venv/bin/python"
+    if [[ ! -x "$python_path" ]]; then
+      echo "检测到虚拟环境目录，但缺少 Linux Python 解释器: $python_path" >&2
+      return 1
+    fi
+    module_name=$(python_module_name "$venv_root") || return 1
+    launch_executable=$python_path
+    launch_args=(-m "$module_name" "${user_args[@]}")
+    launch_workdir=$venv_root
+    return 0
+  fi
+  launch_executable=$(resolve_launcher python3 python) || {
+    echo "未找到 Python 解释器，请安装 python3 或配置 PATH" >&2
+    return 1
+  }
+  launch_args=("$target" "${user_args[@]}")
+}
+
 resolve_shebang() {
   local first_line body interpreter interpreter_name
   local -a parts shebang_args
@@ -117,13 +186,10 @@ resolve_launch_plan() {
   local extension="${target##*.}" lower_extension
   lower_extension=${extension,,}
   launch_args=()
+  launch_workdir=''
   case "$lower_extension" in
     py|pyw)
-      launch_executable=$(resolve_launcher python3 python) || {
-        echo "未找到 Python 解释器，请安装 python3 或配置 PATH" >&2
-        return 1
-      }
-      launch_args=("$target" "${user_args[@]}")
+      resolve_python_launch_plan || return 1
       ;;
     js|mjs|cjs)
       launch_executable=$(resolve_launcher node) || {
@@ -225,7 +291,7 @@ running_pid() {
 }
 
 start() {
-  local managed_pid started_at
+  local managed_pid started_at working_directory
   if managed_pid=$(running_pid); then
     echo "程序已在运行，PID: $managed_pid"
     return 0
@@ -234,9 +300,13 @@ start() {
   rm -f "$pid_file"
   : > "$args_file"
   if [[ ${#user_args[@]} -gt 0 ]]; then printf '%s\0' "${user_args[@]}" > "$args_file"; fi
-  printf '%s\n' "$PWD" > "$workdir_file"
-  # 从调用目录启动，供程序读取该目录中的配置和相对路径数据。
-  nohup "$launch_executable" "${launch_args[@]}" >> "$log_file" 2>&1 < /dev/null &
+  working_directory=${launch_workdir:-$PWD}
+  printf '%s\n' "$working_directory" > "$workdir_file"
+  # 模块模式在项目根目录启动；其他程序从调用目录启动，供程序读取配置和相对路径数据。
+  (
+    cd -- "$working_directory"
+    exec nohup "$launch_executable" "${launch_args[@]}"
+  ) >> "$log_file" 2>&1 < /dev/null &
   managed_pid=$!
   started_at=$(process_start_time "$managed_pid") || started_at=''
   printf '%s %s\n' "$managed_pid" "$started_at" > "$pid_file"

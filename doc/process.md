@@ -2,7 +2,16 @@
 
 这组脚本用于管理以前台方式运行的原生程序和常见脚本。Linux 使用 `process.sh`，Windows 在 PowerShell 中直接使用 `process.ps1`。脚本所在位置不限制目标文件的位置。
 
-启动时会先根据扩展名推理启动方式：已知脚本类型使用对应解释器，未知类型再尝试直接启动；没有扩展名时还会尝试读取 Unix shebang（`#!`）。例如 `.py` 会转换为 `python/python3 script.py`，`.js` 会转换为 `node script.js`，`.sh` 会转换为 `bash script.sh`。解释器需要已安装并位于 `PATH` 中。
+启动时会先根据扩展名推理启动方式：已知脚本类型使用对应解释器，未知类型再尝试直接启动；没有扩展名时还会尝试读取 Unix shebang（`#!`）。例如 `.js` 会转换为 `node script.js`，`.sh` 会转换为 `bash script.sh`。解释器需要已安装并位于 `PATH` 中。
+
+对于 `.py` 和 `.pyw`，脚本会从目标文件目录及其父目录查找 `.venv`，也会检查当前工作目录及其父目录。如果找到虚拟环境，则使用该环境的 Python，并将文件路径转换为 Python 模块名：
+
+```text
+Windows: .venv\Scripts\python.exe -m src.app
+Linux:   .venv/bin/python -m src.app
+```
+
+例如从项目根目录启动 `src/app.py` 时，实际使用 `-m src.app`。没有 `.venv` 时，仍使用系统 `python`、`python3` 或 `py` 直接执行文件。由于 `-m` 要求合法的模块名，目录名和文件名应使用字母、数字和下划线，不能使用连字符等特殊字符。
 
 内置映射包括：
 
