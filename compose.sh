@@ -3,10 +3,23 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
+COMPOSE_FILE=''
 COMPOSE_CMD=()
 
+select_compose_file() {
+    if [ -f "$SCRIPT_DIR/compose.yml" ]; then
+        COMPOSE_FILE="$SCRIPT_DIR/compose.yml"
+    elif [ -f "$SCRIPT_DIR/docker-compose.yml" ]; then
+        COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
+    else
+        echo "错误: 未找到 Compose 文件: $SCRIPT_DIR/compose.yml 或 $SCRIPT_DIR/docker-compose.yml" >&2
+        exit 1
+    fi
+}
+
 require_runtime() {
+    select_compose_file
+
     if ! command -v docker >/dev/null 2>&1; then
         echo "错误: 未找到 docker 命令." >&2
         exit 1
@@ -21,10 +34,6 @@ require_runtime() {
         exit 1
     fi
 
-    if [ ! -f "$COMPOSE_FILE" ]; then
-        echo "错误: 未找到 Compose 文件: $COMPOSE_FILE" >&2
-        exit 1
-    fi
 }
 
 compose() {

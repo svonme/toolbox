@@ -8,7 +8,7 @@
 - 已安装并可用的 Docker Compose，支持以下任一命令：
   - `docker compose`
   - `docker-compose`
-- 项目根目录下存在 `docker-compose.yml`。
+- 项目根目录下存在 `compose.yml` 或 `docker-compose.yml`；脚本会优先使用 `compose.yml`。
 - 在项目根目录执行脚本，或通过脚本路径执行。
 
 首次使用时可以为脚本添加可执行权限：
@@ -74,6 +74,7 @@ chmod +x compose.sh
 ## 行为说明
 
 - 脚本会优先使用 `docker compose`，不可用时再尝试 `docker-compose`。
+- Compose 文件会按 `compose.yml`、`docker-compose.yml` 的顺序查找，两个文件同时存在时使用 `compose.yml`。
 - `restart` 会根据 Compose 文件中的第一个 `container_name` 判断目标容器状态。
 - 如果 Compose 文件中定义了多个 `container_name`，执行 `nginx` 命令时会提示选择目标容器。
 - 执行 `nginx` 命令前，脚本会检查目标容器是否存在且正在运行。
